@@ -1,4 +1,5 @@
 const express = require('express');
+const crypto = require('node:crypto');
 const cors = require('cors');
 const { Pool } = require('pg');
 
@@ -93,8 +94,36 @@ function checkAccess(req, res, next) {
     return res.status(401).json({ error: 'Неверный код доступа' });
   }
   req.role = role;
-  req.userId = req.headers['x-user-id'] || null; // Telegram user id, для личного режима
+  req.userId = verifiedTelegramUser(req.get('x-telegram-init-data'));
   next();
+}
+
+// Verify Telegram WebApp identity before permitting access to personal records.
+function verifiedTelegramUser(raw) {
+  if (!raw || !BOT_TOKEN) return null;
+  try {
+    const p = new URLSearchParams(raw);
+    const hash = p.get('hash');
+    if (!hash || !/^[a-f0-9]{64}$/i.test(hash)) return null;
+    p.delete('hash');
+    const entries = [...p.entries()].sort(([a],[b]) => a < b ? -1 : a > b ? 1 : 0);
+    const check = entries.map(([k,v]) => k+'='+v).join('\n');
+    const key = crypto.createHmac('sha256','WebAppData').update(BOT_TOKEN).digest();
+    const expected = crypto.createHmac('sha256',key).update(check).digest();
+    if (!crypto.timingSafeEqual(expected,Buffer.from(hash,'hex'))) return null;
+    const age = Math.floor(Date.now()/1000)-Number(p.get('auth_date'));
+    if (!Number.isFinite(age) || age < -60 || age > 86400) return null;
+    const user = JSON.parse(p.get('user') || '{}');
+    return Number.isSafeInteger(user.id) ? String(user.id) : null;
+  } catch { return null; }
+}
+
+function validDealInput(date, amount, rateIn, rateOut, kick) {
+  if (typeof date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(date)) return false;
+  const day = new Date(date+'T00:00:00Z');
+  return Number.isFinite(day.getTime()) && day.toISOString().slice(0,10) === date &&
+    [amount,rateIn,rateOut].every(v => typeof v === 'number' && Number.isFinite(v) && v > 0) &&
+    typeof kick === 'number' && Number.isFinite(kick) && kick >= 0 && kick <= 100;
 }
 
 // ---- Роуты ----
@@ -109,8 +138,8 @@ app.get('/api/health', (req, res) => {
 // Кода доступа не требует: наружу ничего не отдаёт.
 app.get('/api/ping', async (req, res) => {
   try {
-    const r = await pool.query('SELECT COUNT(*)::int AS n FROM deals');
-    res.json({ ok: true, deals: r.rows[0].n, at: new Date().toISOString() });
+    await pool.query('SELECT 1 FROM deals LIMIT 1');
+    res.json({ ok: true, at: new Date().toISOString() });
   } catch (e) {
     console.error('Ping: база недоступна:', e.message);
     res.status(503).json({ ok: false, error: 'db unavailable' });
@@ -119,7 +148,7 @@ app.get('/api/ping', async (req, res) => {
 
 // Проверка кода при входе — возвращает роль, без выдачи данных
 app.get('/api/auth', checkAccess, (req, res) => {
-  res.json({ role: req.role });
+  res.json({ role: req.role, personalAvailable: !!req.userId, methods: [1, 2] });
 });
 
 app.get('/api/deals', checkAccess, async (req, res) => {
@@ -160,8 +189,8 @@ app.post('/api/deals', checkAccess, async (req, res) => {
 
   const method = req.body.method === undefined ? 1 : Number(req.body.method);
   if (![1, 2].includes(method)) return res.status(400).json({ error: 'Неверный метод сделки' });
-  if (method === 2 && ![amount, rateIn, rateOut].every(v => Number.isFinite(Number(v)) && Number(v) > 0)) return res.status(400).json({ error: 'Сумма и курсы должны быть положительными числами' });
   const effectiveKick = method === 2 ? 0.4 : (kickbackPct || 0);
+  if (!validDealInput(date, amount, rateIn, rateOut, effectiveKick)) return res.status(400).json({ error: 'Неверные параметры сделки' });
   const dealScope = scope === 'personal' ? 'personal' : 'team';
 
   if (dealScope === 'team' && req.role !== 'admin') {
@@ -200,6 +229,26 @@ app.post('/api/deals', checkAccess, async (req, res) => {
   }
 });
 
+app.put('/api/deals/:id', checkAccess, async (req, res) => {
+  const {date, amount, rateIn, rateOut, kickbackPct} = req.body;
+  const method = Number(req.body.method || 1);
+  const kick = method === 2 ? 0.4 : (kickbackPct || 0);
+  if (![1,2].includes(method) || !validDealInput(date,amount,rateIn,rateOut,kick))
+    return res.status(400).json({error:'Неверные параметры сделки'});
+  try {
+    const result = await pool.query(
+      `UPDATE deals SET date=$2, amount=$3, rate_in=$4, rate_out=$5, kickback_pct=$6, method=$7
+       WHERE id=$1 AND (((scope='team' OR scope IS NULL) AND $8='admin')
+       OR (scope='personal' AND owner_id=$9)) RETURNING *`,
+      [req.params.id,date,amount,rateIn,rateOut,kick,method,req.role,req.userId]);
+    if (!result.rows.length) return res.status(404).json({error:'Сделка не найдена или недоступна'});
+    res.json(rowToDeal(result.rows[0]));
+  } catch(e) {
+    console.error('Ошибка изменения сделки:',e);
+    res.status(500).json({error:'Ошибка базы данных'});
+  }
+});
+
 app.delete('/api/deals/:id', checkAccess, async (req, res) => {
   try {
     const found = await pool.query('SELECT * FROM deals WHERE id = $1', [req.params.id]);
@@ -212,7 +261,7 @@ app.delete('/api/deals/:id', checkAccess, async (req, res) => {
     if (dealScope === 'team' && req.role !== 'admin') {
       return res.status(403).json({ error: 'Только владелец может удалять командные сделки' });
     }
-    if (dealScope === 'personal' && deal.owner_id !== req.userId) {
+    if (dealScope === 'personal' && (!req.userId || deal.owner_id !== req.userId)) {
       return res.status(403).json({ error: 'Это не ваша личная сделка' });
     }
 
@@ -263,7 +312,7 @@ function mskDaysAgo(n) {
 
 async function dealsBetween(from, to) {
   const r = await pool.query(
-    'SELECT * FROM deals WHERE date >= $1 AND date <= $2 ORDER BY date, created_at',
+    "SELECT * FROM deals WHERE (scope = 'team' OR scope IS NULL) AND date >= $1 AND date <= $2 ORDER BY date, created_at",
     [from, to]
   );
   return r.rows;
@@ -275,8 +324,8 @@ function summary(title, rows) {
 
   const c = rows.map(computeDeal);
   const total   = c.reduce((s, x) => s + x.totalToShare, 0);
-  const avgPct  = c.reduce((s, x) => s + x.totalPct, 0) / c.length;
   const buyRub  = rows.reduce((s, d) => s + Number(d.amount), 0);
+  const avgPct = buyRub ? total / buyRub : 0;
   const usdtVol = c.reduce((s, x) => s + x.usdt, 0);
   const share   = total / 4;
 
@@ -393,7 +442,7 @@ async function handleCommand(chatId, cmd, args, userId) {
     }
 
     case '/last': {
-      const r = await pool.query('SELECT * FROM deals ORDER BY date DESC, created_at DESC LIMIT 1');
+      const r = await pool.query("SELECT * FROM deals WHERE scope = 'team' OR scope IS NULL ORDER BY date DESC, created_at DESC LIMIT 1");
       if (!r.rows.length) return tgSend(chatId, 'Сделок пока нет.');
       const d = r.rows[0], c = computeDeal(d);
       return tgSend(chatId,
@@ -465,7 +514,7 @@ async function handleCommand(chatId, cmd, args, userId) {
 
 // Вебхук Telegram. Секрет приходит заголовком, который Telegram ставит сам.
 app.post('/api/tg', async (req, res) => {
-  if (TG_SECRET && req.get('X-Telegram-Bot-Api-Secret-Token') !== TG_SECRET) {
+  if (!TG_SECRET || req.get('X-Telegram-Bot-Api-Secret-Token') !== TG_SECRET) {
     return res.sendStatus(401);
   }
   res.json({ ok: true });            // отвечаем сразу, обрабатываем после
@@ -504,7 +553,7 @@ app.post('/api/tg', async (req, res) => {
 // Защищён тем же секретом, что и вебхук. Если сделок не было — молчит,
 // чтобы не засорять чат ежедневным «сделок нет».
 app.get('/api/report/daily', async (req, res) => {
-  if (TG_SECRET && req.query.key !== TG_SECRET) return res.sendStatus(401);
+  if (!TG_SECRET || req.query.key !== TG_SECRET) return res.sendStatus(401);
   if (!REPORT_CHAT) return res.json({ ok: false, error: 'REPORT_CHAT не задан' });
 
   try {
