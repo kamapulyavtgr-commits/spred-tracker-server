@@ -58,6 +58,7 @@ async function initDb() {
       created_at   BIGINT NOT NULL
     )
   `);
+  await pool.query(`ALTER TABLE deals ADD COLUMN IF NOT EXISTS method SMALLINT NOT NULL DEFAULT 1`);
   console.log('Таблица deals готова.');
 }
 
@@ -73,6 +74,7 @@ function rowToDeal(r) {
     createdBy: r.created_by,
     scope: r.scope,
     ownerId: r.owner_id,
+    method: Number(r.method || 1),
     createdAt: Number(r.created_at)
   };
 }
@@ -156,6 +158,10 @@ app.post('/api/deals', checkAccess, async (req, res) => {
     return res.status(400).json({ error: 'Не хватает полей' });
   }
 
+  const method = req.body.method === undefined ? 1 : Number(req.body.method);
+  if (![1, 2].includes(method)) return res.status(400).json({ error: 'Неверный метод сделки' });
+  if (method === 2 && ![amount, rateIn, rateOut].every(v => Number.isFinite(Number(v)) && Number(v) > 0)) return res.status(400).json({ error: 'Сумма и курсы должны быть положительными числами' });
+  const effectiveKick = method === 2 ? 0.4 : (kickbackPct || 0);
   const dealScope = scope === 'personal' ? 'personal' : 'team';
 
   if (dealScope === 'team' && req.role !== 'admin') {
@@ -168,15 +174,15 @@ app.post('/api/deals', checkAccess, async (req, res) => {
   try {
     await pool.query(
       `INSERT INTO deals
-        (id, date, amount, rate_in, rate_out, kickback_pct, created_by, scope, owner_id, created_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+        (id, date, amount, rate_in, rate_out, kickback_pct, created_by, scope, owner_id, created_at, method)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
       [
         id, date, amount, rateIn, rateOut,
-        kickbackPct || 0,
+        effectiveKick,
         createdBy || '',
         dealScope,
         dealScope === 'personal' ? req.userId : null,
-        Date.now()
+        Date.now(), method
       ]
     );
     res.json({ ok: true });
@@ -184,7 +190,7 @@ app.post('/api/deals', checkAccess, async (req, res) => {
     // сообщаем команде о новой сделке (ответ уже отправлен, мини-апп не ждёт)
     if (dealScope === 'team') {
       notifyNewDeal(
-        { date, amount, rate_in: rateIn, rate_out: rateOut, kickback_pct: kickbackPct || 0 },
+        { date, amount: Number(amount), rate_in: Number(rateIn), rate_out: Number(rateOut), kickback_pct: effectiveKick, method },
         createdBy || null
       ).catch(e => console.error('Уведомление о сделке:', e.message));
     }
@@ -232,13 +238,16 @@ const pctFmt = n => new Intl.NumberFormat('ru-RU', {
 // Та же формула, что и в мини-аппе: кикбек Рауля возвращается в общий котёл,
 // итог делится на четверых поровну.
 function computeDeal(d) {
-  const usdt         = d.amount / d.rate_in;
+  const method = Number(d.method || 1);
+  const fee = method === 2 ? d.amount * 0.015 : 0;
+  const netAmount = d.amount - fee;
+  const usdt         = netAmount / d.rate_in;
   const amountOut    = usdt * d.rate_out;
   const profit       = amountOut - d.amount;
-  const kickback     = d.amount * ((d.kickback_pct || 0) / 100);
+  const kickback     = netAmount * ((method === 2 ? 0.4 : (d.kickback_pct || 0)) / 100);
   const totalToShare = profit + kickback;
   return {
-    usdt, amountOut, profit, kickback, totalToShare,
+    method, fee, netAmount, usdt, amountOut, profit, kickback, totalToShare,
     totalPct: totalToShare / d.amount,
     perPerson: totalToShare / 4
   };
@@ -316,6 +325,8 @@ const HELP =
   '/calc сумма курс_входа курс_выхода — прикинуть профит без сохранения\n' +
   '<i>например: /calc 7800000 81.2 82.3</i>\n' +
   '/add сумма курс_входа курс_выхода — записать сделку <i>(только владелец)</i>\n\n' +
+  '/calc2 сумма курс_входа курс_выхода — расчёт методом 2 (комиссия 1,5%, кикбек 0,4%)\n' +
+  '/add2 сумма курс_входа курс_выхода — записать сделку методом 2 (только владелец)\n\n' +
   '/chatid — id этого чата';
 
 // «81,2» и «7 800 000» тоже понимаем
@@ -339,11 +350,11 @@ function parseDealArgs(args) {
 
 function dealBreakdown(d) {
   const c = computeDeal(d);
-  return `Вход: ${money(d.amount)} по ${d.rate_in.toFixed(2)}\n` +
+  return (c.method === 2 ? `<b>Метод 2</b>\nВход: ${money(d.amount)}\nКомиссия (1,5%): ${money(c.fee)}\nПосле комиссии: ${money(c.netAmount)} по ${d.rate_in.toFixed(2)}\n` : `Вход: ${money(d.amount)} по ${d.rate_in.toFixed(2)}\n`) +
          `Куплено: ${c.usdt.toLocaleString('ru-RU', { maximumFractionDigits: 2 })} USDT\n` +
          `Выход: по ${d.rate_out.toFixed(2)} \u2192 ${money(c.amountOut)}\n\n` +
-         `Спред: ${money(c.profit)}\n` +
-         `Кикбек (${d.kickback_pct}%): ${money(c.kickback)}\n` +
+         `${c.method === 2 ? 'Прибыль после комиссии' : 'Спред'}: ${money(c.profit)}\n` +
+         `Кикбек (${c.method === 2 ? 0.4 : d.kickback_pct}%): ${money(c.kickback)}\n` +
          `<b>Итого: ${money(c.totalToShare)}</b> (${pctFmt(c.totalPct)})\n` +
          `На человека: <b>${money(c.perPerson)}</b>`;
 }
@@ -408,19 +419,25 @@ async function handleCommand(chatId, cmd, args, userId) {
       }
     }
 
-    case '/calc': {
+    case '/calc':
+    case '/calc2': {
+      const method = cmd === '/calc2' ? 2 : 1;
+      if (method === 2 && args.length !== 3) return tgSend(chatId, 'Пример: /calc2 7800000 81.2 82.3');
       const a = parseDealArgs(args);
       if (a.error) {
         return tgSend(chatId, a.error + '\n\nПример: <code>/calc 7800000 81.2 82.3</code>');
       }
-      const d = { amount: a.amount, rate_in: a.rateIn, rate_out: a.rateOut, kickback_pct: a.kick };
+      const d = { amount: a.amount, rate_in: a.rateIn, rate_out: a.rateOut, kickback_pct: method === 2 ? 0.4 : a.kick, method };
       return tgSend(chatId, '<b>Расчёт</b> <i>(не сохранён)</i>\n\n' + dealBreakdown(d));
     }
 
-    case '/add': {
+    case '/add':
+    case '/add2': {
+      const method = cmd === '/add2' ? 2 : 1;
       if (!ADMIN_USERS.includes(String(userId))) {
         return tgSend(chatId, 'Добавлять сделки может только владелец трекера.');
       }
+      if (method === 2 && args.length !== 3) return tgSend(chatId, 'Пример: /add2 7800000 81.2 82.3');
       const a = parseDealArgs(args);
       if (a.error) {
         return tgSend(chatId, a.error + '\n\nПример: <code>/add 7800000 81.2 82.3</code>');
@@ -429,12 +446,12 @@ async function handleCommand(chatId, cmd, args, userId) {
       const date = mskToday();
       const id = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
       await pool.query(
-        `INSERT INTO deals (id, date, amount, rate_in, rate_out, kickback_pct, created_by, scope, owner_id, created_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, 'team', NULL, $8)`,
-        [id, date, a.amount, a.rateIn, a.rateOut, a.kick, 'telegram', Date.now()]
+        `INSERT INTO deals (id, date, amount, rate_in, rate_out, kickback_pct, created_by, scope, owner_id, created_at, method)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, 'team', NULL, $8, $9)`,
+        [id, date, a.amount, a.rateIn, a.rateOut, method === 2 ? 0.4 : a.kick, 'telegram', Date.now(), method]
       );
 
-      const d = { date, amount: a.amount, rate_in: a.rateIn, rate_out: a.rateOut, kickback_pct: a.kick };
+      const d = { date, amount: a.amount, rate_in: a.rateIn, rate_out: a.rateOut, kickback_pct: method === 2 ? 0.4 : a.kick, method };
       await tgSend(chatId, '\u2705 <b>Сделка добавлена</b>\n\n' + dealBreakdown(d));
       // в общий чат — только если команду писали не в нём самом
       if (REPORT_CHAT && REPORT_CHAT !== chatId) await notifyNewDeal(d, null);
