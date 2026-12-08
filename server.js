@@ -384,6 +384,7 @@ async function tgSend(chatId, text) {
 const HELP =
   '<b>Команды трекера</b>\n\n' +
   '/today — профит за сегодня\n' +
+  '/report [дата] — полный отчёт: доходы, расходы, сделки\n' +
   '/week — за последние 7 дней\n' +
   '/month — за текущий месяц\n' +
   '/last — последняя сделка\n' +
@@ -443,6 +444,56 @@ async function handleCommand(chatId, cmd, args, userId) {
     case '/start':
     case '/help':
       return tgSend(chatId, HELP);
+
+    case '/report': {
+      const day = args[0] || mskToday();
+      const parsed = new Date(day + 'T00:00:00Z');
+      if (args.length > 1 || !/^\d{4}-\d{2}-\d{2}$/.test(day) || !Number.isFinite(parsed.getTime()) || parsed.toISOString().slice(0,10) !== day) {
+        return tgSend(chatId, 'Формат: /report или /report 2026-12-08');
+      }
+      const rows = await dealsBetween(day, day);
+      const expenses = (await pool.query('SELECT kind,name,amount_cents,paid FROM work_expenses WHERE day=$1 ORDER BY kind,id',[day])).rows;
+      const t = finance.totals(rows, expenses, computeDeal);
+      const rub = n => money(n/100);
+      const esc = s => String(s).replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
+      const dateLabel = day.split('-').reverse().join('.');
+      const lines = [
+        '<b>📊 Отчёт за '+dateLabel+'</b>',
+        'Сделок: '+t.count+' · Оборот: '+money(t.turnover),
+        '',
+        '<b>Доходы</b>',
+        'Прибыль от обмена: '+rub(t.gross-t.kick),
+        'Расчётный кикбек: '+rub(t.kick),
+        'Всего доходов: '+rub(t.gross),
+        '',
+        '<b>Расходы</b>',
+        'Зарплаты: '+rub(t.salary),
+        'Прочие: '+rub(t.other),
+        'Всего расходов: '+rub(t.salary+t.other),
+        '',
+        '<b>Чистая прибыль: '+rub(t.net)+'</b>',
+        'Доля (25%, в среднем): '+money(t.net/400),
+        '',
+        '<b>Сделки за день</b>'
+      ];
+      if (!rows.length) lines.push('Сделок нет.');
+      rows.forEach((d,i)=>{
+        const c=computeDeal(d);
+        const method=c.method===2?(c.cardsNew?'Карты':'Карты (3.0)'):'Граница';
+        lines.push((i+1)+'. '+method+' · '+money(Number(d.amount))+'\n   '+Number(d.rate_in).toFixed(2)+' → '+Number(d.rate_out).toFixed(2)+' · Доход: '+rub(Math.round(c.totalToShare*100)));
+      });
+      lines.push('', '<b>Расшифровка расходов</b>');
+      if (!expenses.length) lines.push('Расходы не внесены.');
+      expenses.forEach((e,i)=>lines.push((i+1)+'. '+(e.kind==='salary'?'Зарплата':'Прочее')+' · '+esc(e.name)+' — '+rub(Number(e.amount_cents))+' · '+(e.paid?'оплачено':'не оплачено')));
+      const chunks=[]; let chunk='';
+      for (const line of lines) {
+        if (chunk.length+line.length+1>3400) { chunks.push(chunk); chunk='<b>Отчёт за '+dateLabel+' · продолжение</b>\n\n'; }
+        chunk += (chunk ? '\n' : '')+line;
+      }
+      if(chunk)chunks.push(chunk);
+      for(const part of chunks) { if(!(await tgSend(chatId,part))) break; }
+      return;
+    }
 
     case '/today': {
       const d = mskToday();
