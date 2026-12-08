@@ -122,12 +122,14 @@ function verifiedTelegramUser(raw) {
   } catch { return null; }
 }
 
+async function actorQuery(actor,sql,params){const c=await pool.connect();try{await c.query('BEGIN');await c.query("SELECT set_config('spred.actor',$1,true)",[actor]);const r=await c.query(sql,params);await c.query('COMMIT');return r}catch(e){await c.query('ROLLBACK');throw e}finally{c.release()}}
+const requestActor=req=>req.userId?'Telegram '+req.userId:'Администратор (личность не подтверждена)';
 function validDealInput(date, amount, rateIn, rateOut, kick) {
   if (typeof date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(date)) return false;
   const day = new Date(date+'T00:00:00Z');
   return Number.isFinite(day.getTime()) && day.toISOString().slice(0,10) === date &&
     [amount,rateIn,rateOut].every(v => typeof v === 'number' && Number.isFinite(v) && v > 0) &&
-    typeof kick === 'number' && Number.isFinite(kick) && kick >= 0 && kick <= 100;
+    typeof kick === 'number' && Number.isFinite(kick) && kick >= 0 && kick <= 100 && Number.isFinite(amount/rateIn*rateOut) && Number.isFinite(amount/rateOut*rateIn);
 }
 
 // ---- Роуты ----
@@ -193,7 +195,8 @@ app.post('/api/deals', checkAccess, async (req, res) => {
 
   const method = req.body.method === undefined ? 1 : Number(req.body.method);
   if (![1, 2].includes(method)) return res.status(400).json({ error: 'Неверный метод сделки' });
-  const version = method === 2 && Number(req.body.formulaVersion) === 2 ? 2 : 1;
+  if(method===2 && Number(req.body.formulaVersion)!==2) return res.status(409).json({error:'Обновите Mini App для новой формулы «Карты»'});
+  const version = method === 2 ? 2 : 1;
   const effectiveKick = method === 2 ? 0.4 : (kickbackPct || 0);
   if (!validDealInput(date, amount, rateIn, rateOut, effectiveKick)) return res.status(400).json({ error: 'Неверные параметры сделки' });
   const dealScope = scope === 'personal' ? 'personal' : 'team';
@@ -206,7 +209,7 @@ app.post('/api/deals', checkAccess, async (req, res) => {
   }
 
   try {
-    await pool.query(
+    await actorQuery(requestActor(req),
       `INSERT INTO deals
         (id, date, amount, rate_in, rate_out, kickback_pct, created_by, scope, owner_id, created_at, method, formula_version)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
@@ -241,11 +244,12 @@ app.put('/api/deals/:id', checkAccess, async (req, res) => {
   const kick = method === 2 ? 0.4 : (kickbackPct || 0);
   if (![1,2].includes(method) || !validDealInput(date,amount,rateIn,rateOut,kick))
     return res.status(400).json({error:'Неверные параметры сделки'});
+  if(method===2 && ![1,2].includes(Number(req.body.formulaVersion))) return res.status(409).json({error:'Обновите Mini App'});
   try {
-    const result = await pool.query(
+    const result = await actorQuery(requestActor(req),
       `UPDATE deals SET date=$2, amount=$3, rate_in=$4, rate_out=$5, kickback_pct=$6, method=$7, formula_version=CASE WHEN $7=1 THEN 1 WHEN method=2 THEN formula_version ELSE $10 END
        WHERE id=$1 AND (((scope='team' OR scope IS NULL) AND $8='admin')
-       OR (scope='personal' AND owner_id=$9)) RETURNING *`,
+       OR (scope='personal' AND owner_id=$9)) AND ($7=1 OR (method=2 AND formula_version=$10) OR (method=1 AND $10=2)) RETURNING *`,
       [req.params.id,date,amount,rateIn,rateOut,kick,method,req.role,req.userId,Number(req.body.formulaVersion)===2?2:1]);
     if (!result.rows.length) return res.status(404).json({error:'Сделка не найдена или недоступна'});
     res.json(rowToDeal(result.rows[0]));
@@ -272,7 +276,7 @@ app.delete('/api/deals/:id', checkAccess, async (req, res) => {
       return res.status(403).json({ error: 'Это не ваша личная сделка' });
     }
 
-    await pool.query('DELETE FROM deals WHERE id = $1', [req.params.id]);
+    await actorQuery(requestActor(req), 'DELETE FROM deals WHERE id = $1', [req.params.id]);
     res.json({ ok: true });
   } catch (e) {
     if(e.code==='P0001') return res.status(409).json({error:'Рабочий день закрыт'});
@@ -387,7 +391,7 @@ const HELP =
   '/add сумма курс_входа курс_выхода — записать сделку <i>(только владелец)</i>\n\n' +
   '/calc2 сумма курс_входа курс_выхода — расчёт методом 2 (комиссия 1,5%, кикбек 0,4%)\n' +
   '/add2 сумма курс_входа курс_выхода — записать сделку методом 2 (только владелец)\n\n' +
-  '/salary [дата] — доли и выплаты\n/expenses [дата] — расходы\n/debts — невыплаченные суммы\n/reverse сумма [процент] — обратная комиссия\n/close [дата] confirm — закрытие дня (владелец)\n/chatid — id этого чата';
+  '/salary [дата] — доли и выплаты\n/kickback [дата] — расчётный кикбек\n/expenses [дата] — расходы\n/debts — невыплаченные суммы\n/reverse сумма [процент] — обратная комиссия\n/close [дата] confirm — закрытие дня (владелец)\n/chatid — id этого чата';
 
 // «81,2» и «7 800 000» тоже понимаем
 function parseNum(str) {
@@ -425,7 +429,7 @@ function dealBreakdown(d) {
 async function notifyNewDeal(d, author) {
   if (!NOTIFY_NEW_DEAL || !REPORT_CHAT) return;
   await tgSend(REPORT_CHAT,
-    `\u2795 <b>Новая сделка</b>${author ? ' · ' + author : ''}\n` +
+    `\u2795 <b>Новая сделка</b>${author ? ' · ' + String(author).replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c])) : ''}\n` +
     `${d.date.split('-').reverse().join('.')}\n\n` + dealBreakdown(d));
 }
 
@@ -509,7 +513,7 @@ async function handleCommand(chatId, cmd, args, userId) {
 
       const date = mskToday();
       const id = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
-      try { await pool.query(
+      try { await actorQuery('Telegram '+userId,
         `INSERT INTO deals (id, date, amount, rate_in, rate_out, kickback_pct, created_by, scope, owner_id, created_at, method, formula_version)
          VALUES ($1, $2, $3, $4, $5, $6, $7, 'team', NULL, $8, $9, $10)`,
         [id, date, a.amount, a.rateIn, a.rateOut, method === 2 ? 0.4 : a.kick, 'telegram', Date.now(), method, method===2?2:1]
