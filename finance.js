@@ -78,6 +78,11 @@ function routes(app,pool,auth,compute,money,tgSend,reportChat){
  await tx(pool,day,actor,async c=>{const r=await c.query('INSERT INTO work_expenses(id,day,kind,name,amount_cents,note) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(id) DO NOTHING RETURNING *',[id,day,kind,name.trim(),cents(amount),note.trim()]);if(r.rows.length)await log(c,day,actor,'expense_add',r.rows[0])});
  res.json({ok:true,id});
  }));
+ app.put('/api/finance/expense/:id',auth,wrap(async(req,res)=>{
+ const actor=admin(req),day=dayOf(req),{kind,name,note='',amount}=req.body;
+ if(!['salary','other'].includes(kind)||typeof name!=='string'||!name.trim()||name.length>100||typeof note!=='string'||note.length>300||typeof amount!=='number'||!Number.isFinite(amount)||amount<=0||amount>1e9||cents(amount)<1)throw fail('Проверьте параметры расхода');
+ await tx(pool,day,actor,async c=>{const before=(await c.query('SELECT * FROM work_expenses WHERE id=$1 AND day=$2 AND paid=false FOR UPDATE',[req.params.id,day])).rows[0];if(!before)throw fail('Расход не найден или уже оплачен',409);const after=(await c.query('UPDATE work_expenses SET kind=$3,name=$4,amount_cents=$5,note=$6 WHERE id=$1 AND day=$2 RETURNING *',[req.params.id,day,kind,name.trim(),cents(amount),note.trim()])).rows[0];await log(c,day,actor,'expense_update',{before,after})});res.json({ok:true});
+ }));
  app.post('/api/finance/expense/:id/status',auth,wrap(async(req,res)=>{
  const actor=admin(req),day=dayOf(req);if(typeof req.body.paid!=='boolean')throw fail('Неверный статус');
  await tx(pool,day,actor,async c=>{const r=await c.query('UPDATE work_expenses SET paid=$3 WHERE id=$1 AND day=$2 RETURNING *',[req.params.id,day,req.body.paid]);if(!r.rows.length)throw fail('Расход не найден',404);await log(c,day,actor,'expense_status',r.rows[0])});res.json({ok:true});
