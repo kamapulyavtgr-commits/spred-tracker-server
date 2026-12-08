@@ -15,7 +15,9 @@ async function init(pool){
  await c.query("CREATE TABLE IF NOT EXISTS work_payouts (day text NOT NULL, person integer NOT NULL CHECK(person BETWEEN 0 AND 3), amount_cents bigint NOT NULL CHECK(amount_cents>=0), PRIMARY KEY(day,person))");
  await c.query("CREATE TABLE IF NOT EXISTS work_days (day text PRIMARY KEY, closed_at timestamptz NOT NULL DEFAULT now())");
  await c.query("CREATE TABLE IF NOT EXISTS work_audit (id bigserial PRIMARY KEY, day text NOT NULL, at timestamptz NOT NULL DEFAULT now(), actor text NOT NULL, action text NOT NULL, details jsonb NOT NULL)");
- for(const t of ['work_expenses','work_payouts','work_days','work_audit']) await c.query('ALTER TABLE '+t+' ENABLE ROW LEVEL SECURITY');
+ await c.query("CREATE TABLE IF NOT EXISTS work_finance_config (key text PRIMARY KEY, value text NOT NULL)");
+ await c.query("INSERT INTO work_finance_config(key,value) VALUES('started_day',$1) ON CONFLICT(key) DO NOTHING",[new Date(Date.now()+10800000).toISOString().slice(0,10)]);
+ for(const t of ['work_expenses','work_payouts','work_days','work_audit','work_finance_config']) await c.query('ALTER TABLE '+t+' ENABLE ROW LEVEL SECURITY');
  await c.query("CREATE INDEX IF NOT EXISTS work_expenses_day_idx ON work_expenses(day)");
  await c.query("CREATE INDEX IF NOT EXISTS work_audit_day_idx ON work_audit(day,id DESC)");
  await c.query("CREATE OR REPLACE FUNCTION spred_guard_work_day() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE d1 text; d2 text; d text; BEGIN IF TG_TABLE_NAME='deals' THEN IF TG_OP<>'INSERT' THEN IF COALESCE(OLD.scope,'team')='team' THEN d1:=OLD.date; END IF; END IF; IF TG_OP<>'DELETE' THEN IF COALESCE(NEW.scope,'team')='team' THEN d2:=NEW.date; END IF; END IF; ELSE IF TG_OP<>'INSERT' THEN d1:=OLD.day; END IF; IF TG_OP<>'DELETE' THEN d2:=NEW.day; END IF; IF TG_OP='UPDATE' THEN IF OLD.day=NEW.day AND OLD.id=NEW.id AND OLD.kind=NEW.kind AND OLD.name=NEW.name AND OLD.amount_cents=NEW.amount_cents AND OLD.note=NEW.note THEN RETURN NEW; END IF; END IF; END IF; FOR d IN SELECT DISTINCT v FROM unnest(ARRAY[d1,d2]) AS x(v) WHERE v IS NOT NULL ORDER BY v LOOP PERFORM pg_advisory_xact_lock(hashtext('spred-day:'||d)); IF EXISTS(SELECT 1 FROM work_days WHERE day=d) THEN RAISE EXCEPTION 'work day closed' USING ERRCODE='P0001'; END IF; END LOOP; IF TG_OP='DELETE' THEN RETURN OLD; END IF; RETURN NEW; END $$");
@@ -39,7 +41,9 @@ async function data(db,from,to){
  const expenses=(await db.query('SELECT * FROM work_expenses WHERE day BETWEEN $1 AND $2 ORDER BY day DESC,id',params)).rows.map(x=>({...x,amount_cents:Number(x.amount_cents)}));
  const payouts=(await db.query('SELECT * FROM work_payouts WHERE day BETWEEN $1 AND $2 ORDER BY day DESC,person',params)).rows.map(x=>({...x,amount_cents:Number(x.amount_cents)}));
  const closed=(await db.query('SELECT * FROM work_days WHERE day BETWEEN $1 AND $2 ORDER BY day DESC',params)).rows;
- return {expenses,payouts,closed};
+ const startedDay=(await db.query("SELECT value FROM work_finance_config WHERE key='started_day'")).rows[0]?.value;
+ if(!validDay(startedDay))throw Error('Missing finance start date');
+ return {expenses,payouts,closed,startedDay};
 }
 function totals(rows,expenses,compute){
  const c=rows.map(compute),gross=c.reduce((s,x)=>s+cents(x.totalToShare),0),kick=c.reduce((s,x)=>s+cents(x.kickback),0);
@@ -107,12 +111,12 @@ async function command({pool,chatId,cmd,args,userId,ADMIN_USERS,computeDeal,mone
  if(cmd==='/debts'){
  const d=await data(pool),rows=(await pool.query("SELECT * FROM deals WHERE COALESCE(scope,'team')='team'")).rows;
  const days=[...new Set([...rows.map(x=>x.date),...d.expenses.map(x=>x.day),...d.payouts.map(x=>x.day)])];
- let due=0,over=0;for(const day of days){const t=totals(rows.filter(x=>x.date===day),d.expenses.filter(x=>x.day===day),computeDeal);t.shares.forEach((s,i)=>{const diff=Math.max(0,s)-(d.payouts.find(p=>p.day===day&&p.person===i)?.amount_cents||0);due+=Math.max(0,diff);over+=Math.max(0,-diff)})}const expenses=d.expenses.filter(x=>!x.paid).reduce((s,x)=>s+x.amount_cents,0);await tgSend(chatId,'Доли к выдаче: '+money(rub(due))+'\nНеоплаченные расходы: '+money(rub(expenses))+'\nПереплата долей: '+money(rub(over)));return true;
+ let due=0,over=0;const tracked=days.filter(day=>day>=d.startedDay||d.expenses.some(x=>x.day===day)||d.payouts.some(x=>x.day===day)||d.closed.some(x=>x.day===day));for(const day of tracked){const t=totals(rows.filter(x=>x.date===day),d.expenses.filter(x=>x.day===day),computeDeal);t.shares.forEach((s,i)=>{const diff=Math.max(0,s)-(d.payouts.find(p=>p.day===day&&p.person===i)?.amount_cents||0);due+=Math.max(0,diff);over+=Math.max(0,-diff)})}const expenses=d.expenses.filter(x=>!x.paid).reduce((s,x)=>s+x.amount_cents,0);await tgSend(chatId,'Доли к выдаче: '+money(rub(due))+'\nНеоплаченные расходы: '+money(rub(expenses))+'\nПереплата долей: '+money(rub(over))+'\nС '+d.startedDay+' и отдельно внесённые исторические дни.');return true;
  }
  const day=args[0]&&args[0]!=='confirm'?args[0]:mskToday();if(!validDay(day))throw fail('Дата в формате ГГГГ-ММ-ДД');
  if(cmd==='/close'){if(!ADMIN_USERS.includes(String(userId)))throw fail('Только администратор');if(args.at(-1)!=='confirm'){await tgSend(chatId,'Для закрытия: /close '+day+' confirm');return true}const t=await close(pool,day,'Telegram '+userId,computeDeal);const msg=report('Рабочий день закрыт: '+day,t,money);await tgSend(chatId,msg);return true}
  const t=await daily(pool,day,computeDeal);
- if(cmd==='/salary'){await tgSend(chatId,report('Зарплаты '+day,t,money)+'\n\n'+people.map((p,i)=>{const paid=t.payouts.find(x=>x.person===i)?.amount_cents||0;return p+': '+money(rub(t.shares[i]))+' · выдано '+money(rub(paid))}).join('\n'))}
+ if(cmd==='/salary'){await tgSend(chatId,report('Зарплаты '+day,t,money)+'\n\n'+people.map((p,i)=>{const record=t.payouts.find(x=>x.person===i),tracked=day>=t.startedDay||t.expenses.length||t.payouts.length||t.closed.length;return p+': '+money(rub(t.shares[i]))+' · '+(record?'выдано '+money(rub(record.amount_cents)):tracked?'не выдано':'история выплат неизвестна')}).join('\n'))}
  else if(cmd==='/expenses')await tgSend(chatId,'<b>Расходы '+day+'</b>\n'+t.expenses.slice(0,25).map(x=>safe(x.name)+': '+money(rub(x.amount_cents))+(x.paid?' ✓':' · не оплачено')).join('\n')+'\nИтого: '+money(rub(t.salary+t.other))+(t.expenses.length>25?'\nПолный список в Mini App':''));
  else await tgSend(chatId,'Расчётный кикбек '+day+': '+money(rub(t.kick)));
  }catch(e){if(!e.status)console.error('Finance command:',e.message);await tgSend(chatId,e.status?e.message:'Ошибка финансового учёта')}
