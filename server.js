@@ -364,17 +364,20 @@ async function fetchRate() {
 async function tgSend(chatId, text) {
   if (!BOT_TOKEN) return;
   try {
-    await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/sendMessage`, {
+    const response = await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/sendMessage`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         chat_id: chatId, text,
         parse_mode: 'HTML',
         disable_web_page_preview: true
-      })
+      }), signal: AbortSignal.timeout(10000)
     });
+    if(!response.ok) { console.error('Telegram sendMessage: HTTP',response.status); return false; }
+    return true;
   } catch (e) {
-    console.error('Telegram sendMessage:', e.message);
+    console.error('Telegram sendMessage: ошибка соединения');
+    return false;
   }
 }
 
@@ -389,8 +392,8 @@ const HELP =
   '/calc сумма курс_входа курс_выхода — прикинуть профит без сохранения\n' +
   '<i>например: /calc 7800000 81.2 82.3</i>\n' +
   '/add сумма курс_входа курс_выхода — записать сделку <i>(только владелец)</i>\n\n' +
-  '/calc2 сумма курс_входа курс_выхода — расчёт методом 2 (комиссия 1,5%, кикбек 0,4%)\n' +
-  '/add2 сумма курс_входа курс_выхода — записать сделку методом 2 (только владелец)\n\n' +
+  '/calc2 сумма курс_входа курс_выхода — расчёт методом «Карты» (комиссия 1,5%, кикбек 0,4% от закупки)\n' +
+  '/add2 сумма курс_входа курс_выхода — записать сделку методом «Карты» (только владелец)\n\n' +
   '/salary [дата] — доли и выплаты\n/kickback [дата] — расчётный кикбек\n/expenses [дата] — расходы\n/debts — невыплаченные суммы\n/reverse сумма [процент] — обратная комиссия\n/close [дата] confirm — закрытие дня (владелец)\n/chatid — id этого чата';
 
 // «81,2» и «7 800 000» тоже понимаем
@@ -416,7 +419,7 @@ function parseDealArgs(args) {
 function dealBreakdown(d) {
   const c = computeDeal(d);
   if (c.cardsNew) return `<b>Метод «Карты»</b>\nСумма клиента: ${money(d.amount)}\nКомиссия (1,5%): ${money(c.fee)}\nДоступно: ${money(c.netAmount)}\nКлиенту: ${c.usdt.toLocaleString('ru-RU',{maximumFractionDigits:4})} USDT по ${d.rate_out}\nЗакупка по ${d.rate_in}: ${money(c.purchaseCost)}\nПрибыль от обмена: ${money(c.profit)}\nКикбек (0,4% от закупки): ${money(c.kickback)}\n<b>Итого: ${money(c.totalToShare)}</b> (${pctFmt(c.totalPct)})\nНа человека до расходов: ${money(c.perPerson)}`;
-  return (c.method === 2 ? `<b>Метод 2</b>\nВход: ${money(d.amount)}\nКомиссия (1,5%): ${money(c.fee)}\nПосле комиссии: ${money(c.netAmount)} по ${d.rate_in.toFixed(2)}\n` : `Вход: ${money(d.amount)} по ${d.rate_in.toFixed(2)}\n`) +
+  return (c.method === 2 ? `<b>Метод «Карты» · формула 3.0</b>\nВход: ${money(d.amount)}\nКомиссия (1,5%): ${money(c.fee)}\nПосле комиссии: ${money(c.netAmount)} по ${d.rate_in.toFixed(2)}\n` : `Вход: ${money(d.amount)} по ${d.rate_in.toFixed(2)}\n`) +
          `Куплено: ${c.usdt.toLocaleString('ru-RU', { maximumFractionDigits: 2 })} USDT\n` +
          `Выход: по ${d.rate_out.toFixed(2)} \u2192 ${money(c.amountOut)}\n\n` +
          `${c.method === 2 ? 'Прибыль после комиссии' : 'Спред'}: ${money(c.profit)}\n` +
@@ -470,7 +473,7 @@ async function handleCommand(chatId, cmd, args, userId) {
         `Вход: ${money(Number(d.amount))} по ${Number(d.rate_in).toFixed(2)}\n` +
         `Выход: по ${Number(d.rate_out).toFixed(2)}\n` +
         `Профит: <b>${money(c.totalToShare)}</b> (${pctFmt(c.totalPct)})\n` +
-        `На человека: ${money(c.perPerson)}`);
+        `На человека до расходов: ${money(c.perPerson)}`);
     }
 
     case '/rate': {
