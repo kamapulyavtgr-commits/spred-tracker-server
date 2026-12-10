@@ -2,6 +2,7 @@ const express = require('express');
 const crypto = require('node:crypto');
 const cors = require('cors');
 const { Pool } = require('pg');
+const finance = require('./finance');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -60,7 +61,9 @@ async function initDb() {
     )
   `);
   await pool.query(`ALTER TABLE deals ADD COLUMN IF NOT EXISTS method SMALLINT NOT NULL DEFAULT 1`);
-  console.log('Таблица deals готова.');
+  await pool.query(`ALTER TABLE deals ADD COLUMN IF NOT EXISTS formula_version SMALLINT NOT NULL DEFAULT 1`);
+  await finance.init(pool);
+  console.log('Таблицы готовы.');
 }
 
 // Преобразование строки БД в формат, который ждёт фронтенд
@@ -76,6 +79,7 @@ function rowToDeal(r) {
     scope: r.scope,
     ownerId: r.owner_id,
     method: Number(r.method || 1),
+    formulaVersion: Number(r.formula_version || 1),
     createdAt: Number(r.created_at)
   };
 }
@@ -118,12 +122,14 @@ function verifiedTelegramUser(raw) {
   } catch { return null; }
 }
 
+async function actorQuery(actor,sql,params){const c=await pool.connect();try{await c.query('BEGIN');await c.query("SELECT set_config('spred.actor',$1,true)",[actor]);const r=await c.query(sql,params);await c.query('COMMIT');return r}catch(e){await c.query('ROLLBACK');throw e}finally{c.release()}}
+const requestActor=req=>req.userId?'Telegram '+req.userId:'Администратор (личность не подтверждена)';
 function validDealInput(date, amount, rateIn, rateOut, kick) {
   if (typeof date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(date)) return false;
   const day = new Date(date+'T00:00:00Z');
   return Number.isFinite(day.getTime()) && day.toISOString().slice(0,10) === date &&
     [amount,rateIn,rateOut].every(v => typeof v === 'number' && Number.isFinite(v) && v > 0) &&
-    typeof kick === 'number' && Number.isFinite(kick) && kick >= 0 && kick <= 100;
+    typeof kick === 'number' && Number.isFinite(kick) && kick >= 0 && kick <= 100 && Number.isFinite(amount/rateIn*rateOut) && Number.isFinite(amount/rateOut*rateIn);
 }
 
 // ---- Роуты ----
@@ -148,7 +154,7 @@ app.get('/api/ping', async (req, res) => {
 
 // Проверка кода при входе — возвращает роль, без выдачи данных
 app.get('/api/auth', checkAccess, (req, res) => {
-  res.json({ role: req.role, personalAvailable: !!req.userId, methods: [1, 2] });
+  res.json({ role: req.role, personalAvailable: !!req.userId, methods: [1, 2], cardsFormulaVersion: 2, finance: true });
 });
 
 app.get('/api/deals', checkAccess, async (req, res) => {
@@ -189,6 +195,8 @@ app.post('/api/deals', checkAccess, async (req, res) => {
 
   const method = req.body.method === undefined ? 1 : Number(req.body.method);
   if (![1, 2].includes(method)) return res.status(400).json({ error: 'Неверный метод сделки' });
+  if(method===2 && Number(req.body.formulaVersion)!==2) return res.status(409).json({error:'Обновите Mini App для новой формулы «Карты»'});
+  const version = method === 2 ? 2 : 1;
   const effectiveKick = method === 2 ? 0.4 : (kickbackPct || 0);
   if (!validDealInput(date, amount, rateIn, rateOut, effectiveKick)) return res.status(400).json({ error: 'Неверные параметры сделки' });
   const dealScope = scope === 'personal' ? 'personal' : 'team';
@@ -201,17 +209,17 @@ app.post('/api/deals', checkAccess, async (req, res) => {
   }
 
   try {
-    await pool.query(
+    await actorQuery(requestActor(req),
       `INSERT INTO deals
-        (id, date, amount, rate_in, rate_out, kickback_pct, created_by, scope, owner_id, created_at, method)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+        (id, date, amount, rate_in, rate_out, kickback_pct, created_by, scope, owner_id, created_at, method, formula_version)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
       [
         id, date, amount, rateIn, rateOut,
         effectiveKick,
         createdBy || '',
         dealScope,
         dealScope === 'personal' ? req.userId : null,
-        Date.now(), method
+        Date.now(), method, version
       ]
     );
     res.json({ ok: true });
@@ -219,11 +227,12 @@ app.post('/api/deals', checkAccess, async (req, res) => {
     // сообщаем команде о новой сделке (ответ уже отправлен, мини-апп не ждёт)
     if (dealScope === 'team') {
       notifyNewDeal(
-        { date, amount: Number(amount), rate_in: Number(rateIn), rate_out: Number(rateOut), kickback_pct: effectiveKick, method },
+        { date, amount: Number(amount), rate_in: Number(rateIn), rate_out: Number(rateOut), kickback_pct: effectiveKick, method, formula_version: version },
         createdBy || null
       ).catch(e => console.error('Уведомление о сделке:', e.message));
     }
   } catch (e) {
+    if(e.code==='P0001') return res.status(409).json({error:'Рабочий день закрыт'});
     console.error('Ошибка сохранения сделки:', e);
     res.status(500).json({ error: 'Ошибка базы данных' });
   }
@@ -235,15 +244,17 @@ app.put('/api/deals/:id', checkAccess, async (req, res) => {
   const kick = method === 2 ? 0.4 : (kickbackPct || 0);
   if (![1,2].includes(method) || !validDealInput(date,amount,rateIn,rateOut,kick))
     return res.status(400).json({error:'Неверные параметры сделки'});
+  if(method===2 && ![1,2].includes(Number(req.body.formulaVersion))) return res.status(409).json({error:'Обновите Mini App'});
   try {
-    const result = await pool.query(
-      `UPDATE deals SET date=$2, amount=$3, rate_in=$4, rate_out=$5, kickback_pct=$6, method=$7
+    const result = await actorQuery(requestActor(req),
+      `UPDATE deals SET date=$2, amount=$3, rate_in=$4, rate_out=$5, kickback_pct=$6, method=$7, formula_version=CASE WHEN $7=1 THEN 1 WHEN method=2 THEN formula_version ELSE $10 END
        WHERE id=$1 AND (((scope='team' OR scope IS NULL) AND $8='admin')
-       OR (scope='personal' AND owner_id=$9)) RETURNING *`,
-      [req.params.id,date,amount,rateIn,rateOut,kick,method,req.role,req.userId]);
+       OR (scope='personal' AND owner_id=$9)) AND ($7=1 OR (method=2 AND formula_version=$10) OR (method=1 AND $10=2)) RETURNING *`,
+      [req.params.id,date,amount,rateIn,rateOut,kick,method,req.role,req.userId,Number(req.body.formulaVersion)===2?2:1]);
     if (!result.rows.length) return res.status(404).json({error:'Сделка не найдена или недоступна'});
     res.json(rowToDeal(result.rows[0]));
   } catch(e) {
+    if(e.code==='P0001') return res.status(409).json({error:'Рабочий день закрыт'});
     console.error('Ошибка изменения сделки:',e);
     res.status(500).json({error:'Ошибка базы данных'});
   }
@@ -265,9 +276,10 @@ app.delete('/api/deals/:id', checkAccess, async (req, res) => {
       return res.status(403).json({ error: 'Это не ваша личная сделка' });
     }
 
-    await pool.query('DELETE FROM deals WHERE id = $1', [req.params.id]);
+    await actorQuery(requestActor(req), 'DELETE FROM deals WHERE id = $1', [req.params.id]);
     res.json({ ok: true });
   } catch (e) {
+    if(e.code==='P0001') return res.status(409).json({error:'Рабочий день закрыт'});
     console.error('Ошибка удаления сделки:', e);
     res.status(500).json({ error: 'Ошибка базы данных' });
   }
@@ -290,13 +302,16 @@ function computeDeal(d) {
   const method = Number(d.method || 1);
   const fee = method === 2 ? d.amount * 0.015 : 0;
   const netAmount = d.amount - fee;
-  const usdt         = netAmount / d.rate_in;
-  const amountOut    = usdt * d.rate_out;
-  const profit       = amountOut - d.amount;
-  const kickback     = netAmount * ((method === 2 ? 0.4 : (d.kickback_pct || 0)) / 100);
+  const formulaVersion = Number(d.formula_version || 1);
+  const cardsNew = method === 2 && formulaVersion === 2;
+  const usdt = cardsNew ? d.amount / d.rate_out : netAmount / d.rate_in;
+  const purchaseCost = cardsNew ? usdt * d.rate_in : netAmount;
+  const amountOut = cardsNew ? d.amount : usdt * d.rate_out;
+  const profit = cardsNew ? netAmount - purchaseCost : amountOut - d.amount;
+  const kickback = purchaseCost * ((method === 2 ? 0.4 : (d.kickback_pct || 0)) / 100);
   const totalToShare = profit + kickback;
   return {
-    method, fee, netAmount, usdt, amountOut, profit, kickback, totalToShare,
+    method, formulaVersion, cardsNew, fee, netAmount, usdt, purchaseCost, amountOut, profit, kickback, totalToShare,
     totalPct: totalToShare / d.amount,
     perPerson: totalToShare / 4
   };
@@ -349,23 +364,27 @@ async function fetchRate() {
 async function tgSend(chatId, text) {
   if (!BOT_TOKEN) return;
   try {
-    await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/sendMessage`, {
+    const response = await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/sendMessage`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         chat_id: chatId, text,
         parse_mode: 'HTML',
         disable_web_page_preview: true
-      })
+      }), signal: AbortSignal.timeout(10000)
     });
+    if(!response.ok) { console.error('Telegram sendMessage: HTTP',response.status); return false; }
+    return true;
   } catch (e) {
-    console.error('Telegram sendMessage:', e.message);
+    console.error('Telegram sendMessage: ошибка соединения');
+    return false;
   }
 }
 
 const HELP =
   '<b>Команды трекера</b>\n\n' +
   '/today — профит за сегодня\n' +
+  '/report [дата] — полный отчёт: доходы, расходы, сделки\n' +
   '/week — за последние 7 дней\n' +
   '/month — за текущий месяц\n' +
   '/last — последняя сделка\n' +
@@ -374,9 +393,9 @@ const HELP =
   '/calc сумма курс_входа курс_выхода — прикинуть профит без сохранения\n' +
   '<i>например: /calc 7800000 81.2 82.3</i>\n' +
   '/add сумма курс_входа курс_выхода — записать сделку <i>(только владелец)</i>\n\n' +
-  '/calc2 сумма курс_входа курс_выхода — расчёт методом 2 (комиссия 1,5%, кикбек 0,4%)\n' +
-  '/add2 сумма курс_входа курс_выхода — записать сделку методом 2 (только владелец)\n\n' +
-  '/chatid — id этого чата';
+  '/calc2 сумма курс_входа курс_выхода — расчёт методом «Карты» (комиссия 1,5%, кикбек 0,4% от закупки)\n' +
+  '/add2 сумма курс_входа курс_выхода — записать сделку методом «Карты» (только владелец)\n\n' +
+  '/salary [дата] — доли и выплаты\n/kickback [дата] — расчётный кикбек\n/expenses [дата] — расходы\n/debts — невыплаченные суммы\n/reverse сумма [процент] — обратная комиссия\n/close [дата] confirm — закрытие дня (владелец)\n/chatid — id этого чата';
 
 // «81,2» и «7 800 000» тоже понимаем
 function parseNum(str) {
@@ -394,12 +413,14 @@ function parseDealArgs(args) {
   if (!amount || !rateIn || !rateOut) return { error: 'Нужны три числа: сумма, курс входа, курс выхода.' };
   if (amount <= 0 || rateIn <= 0 || rateOut <= 0) return { error: 'Числа должны быть больше нуля.' };
   if (!Number.isFinite(kick) || kick < 0) return { error: 'Кикбек указан неверно.' };
+  if(kick>100 || !Number.isFinite(amount/rateIn*rateOut) || !Number.isFinite(amount/rateOut*rateIn)) return {error:'Проверьте диапазон чисел.'};
   return { amount, rateIn, rateOut, kick };
 }
 
 function dealBreakdown(d) {
   const c = computeDeal(d);
-  return (c.method === 2 ? `<b>Метод 2</b>\nВход: ${money(d.amount)}\nКомиссия (1,5%): ${money(c.fee)}\nПосле комиссии: ${money(c.netAmount)} по ${d.rate_in.toFixed(2)}\n` : `Вход: ${money(d.amount)} по ${d.rate_in.toFixed(2)}\n`) +
+  if (c.cardsNew) return `<b>Метод «Карты»</b>\nСумма клиента: ${money(d.amount)}\nКомиссия (1,5%): ${money(c.fee)}\nДоступно: ${money(c.netAmount)}\nКлиенту: ${c.usdt.toLocaleString('ru-RU',{maximumFractionDigits:4})} USDT по ${d.rate_out}\nЗакупка по ${d.rate_in}: ${money(c.purchaseCost)}\nПрибыль от обмена: ${money(c.profit)}\nКикбек (0,4% от закупки): ${money(c.kickback)}\n<b>Итого: ${money(c.totalToShare)}</b> (${pctFmt(c.totalPct)})\nНа человека до расходов: ${money(c.perPerson)}`;
+  return (c.method === 2 ? `<b>Метод «Карты» · формула 3.0</b>\nВход: ${money(d.amount)}\nКомиссия (1,5%): ${money(c.fee)}\nПосле комиссии: ${money(c.netAmount)} по ${d.rate_in.toFixed(2)}\n` : `Вход: ${money(d.amount)} по ${d.rate_in.toFixed(2)}\n`) +
          `Куплено: ${c.usdt.toLocaleString('ru-RU', { maximumFractionDigits: 2 })} USDT\n` +
          `Выход: по ${d.rate_out.toFixed(2)} \u2192 ${money(c.amountOut)}\n\n` +
          `${c.method === 2 ? 'Прибыль после комиссии' : 'Спред'}: ${money(c.profit)}\n` +
@@ -412,33 +433,85 @@ function dealBreakdown(d) {
 async function notifyNewDeal(d, author) {
   if (!NOTIFY_NEW_DEAL || !REPORT_CHAT) return;
   await tgSend(REPORT_CHAT,
-    `\u2795 <b>Новая сделка</b>${author ? ' · ' + author : ''}\n` +
+    `\u2795 <b>Новая сделка</b>${author ? ' · ' + String(author).replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c])) : ''}\n` +
     `${d.date.split('-').reverse().join('.')}\n\n` + dealBreakdown(d));
 }
 
 async function handleCommand(chatId, cmd, args, userId) {
+  const handled = await finance.command({pool,chatId,cmd,args,userId,ADMIN_USERS,computeDeal,money,tgSend,mskToday});
+  if(handled) return;
   switch (cmd) {
     case '/start':
     case '/help':
       return tgSend(chatId, HELP);
 
+    case '/report': {
+      const day = args[0] || mskToday();
+      const parsed = new Date(day + 'T00:00:00Z');
+      if (args.length > 1 || !/^\d{4}-\d{2}-\d{2}$/.test(day) || !Number.isFinite(parsed.getTime()) || parsed.toISOString().slice(0,10) !== day) {
+        return tgSend(chatId, 'Формат: /report или /report 2026-12-08');
+      }
+      const rows = await dealsBetween(day, day);
+      const expenses = (await pool.query('SELECT kind,name,amount_cents,paid FROM work_expenses WHERE day=$1 ORDER BY kind,id',[day])).rows;
+      const t = finance.totals(rows, expenses, computeDeal);
+      const rub = n => money(n/100);
+      const esc = s => String(s).replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
+      const dateLabel = day.split('-').reverse().join('.');
+      const lines = [
+        '<b>📊 Отчёт за '+dateLabel+'</b>',
+        'Сделок: '+t.count+' · Оборот: '+money(t.turnover),
+        '',
+        '<b>Доходы</b>',
+        'Прибыль от обмена: '+rub(t.gross-t.kick),
+        'Расчётный кикбек: '+rub(t.kick),
+        'Всего доходов: '+rub(t.gross),
+        '',
+        '<b>Расходы</b>',
+        'Зарплаты: '+rub(t.salary),
+        'Прочие: '+rub(t.other),
+        'Всего расходов: '+rub(t.salary+t.other),
+        '',
+        '<b>Чистая прибыль: '+rub(t.net)+'</b>',
+        'Доля (25%, в среднем): '+money(t.net/400),
+        '',
+        '<b>Сделки за день</b>'
+      ];
+      if (!rows.length) lines.push('Сделок нет.');
+      rows.forEach((d,i)=>{
+        const c=computeDeal(d);
+        const method=c.method===2?(c.cardsNew?'Карты':'Карты (3.0)'):'Граница';
+        lines.push((i+1)+'. '+method+' · '+money(Number(d.amount))+'\n   '+Number(d.rate_in).toFixed(2)+' → '+Number(d.rate_out).toFixed(2)+' · Доход: '+rub(Math.round(c.totalToShare*100)));
+      });
+      lines.push('', '<b>Расшифровка расходов</b>');
+      if (!expenses.length) lines.push('Расходы не внесены.');
+      expenses.forEach((e,i)=>lines.push((i+1)+'. '+(e.kind==='salary'?'Зарплата':'Прочее')+' · '+esc(e.name)+' — '+rub(Number(e.amount_cents))+' · '+(e.paid?'оплачено':'не оплачено')));
+      const chunks=[]; let chunk='';
+      for (const line of lines) {
+        if (chunk.length+line.length+1>3400) { chunks.push(chunk); chunk='<b>Отчёт за '+dateLabel+' · продолжение</b>\n\n'; }
+        chunk += (chunk ? '\n' : '')+line;
+      }
+      if(chunk)chunks.push(chunk);
+      for(const part of chunks) { if(!(await tgSend(chatId,part))) break; }
+      return;
+    }
+
     case '/today': {
       const d = mskToday();
       const rows = await dealsBetween(d, d);
-      return tgSend(chatId, summary('Сегодня, ' + d.split('-').reverse().join('.'), rows));
+      return tgSend(chatId, await finance.periodSummary(pool, 'Сегодня, ' + d.split('-').reverse().join('.'), rows, d, d, computeDeal, money));
     }
 
     case '/week': {
       const from = mskDaysAgo(6), to = mskToday();
       const rows = await dealsBetween(from, to);
       const label = from.split('-').reverse().join('.') + ' — ' + to.split('-').reverse().join('.');
-      return tgSend(chatId, summary('Последние 7 дней (' + label + ')', rows));
+      return tgSend(chatId, await finance.periodSummary(pool, 'Последние 7 дней (' + label + ')', rows, from, to, computeDeal, money));
     }
 
     case '/month': {
       const to = mskToday(), from = to.slice(0, 7) + '-01';
       const rows = await dealsBetween(from, to);
-      return tgSend(chatId, summary('Текущий месяц', rows));
+      return tgSend(chatId, await finance.periodSummary(pool, 'Текущий месяц', rows, from, to, computeDeal, money));
     }
 
     case '/last': {
@@ -451,7 +524,7 @@ async function handleCommand(chatId, cmd, args, userId) {
         `Вход: ${money(Number(d.amount))} по ${Number(d.rate_in).toFixed(2)}\n` +
         `Выход: по ${Number(d.rate_out).toFixed(2)}\n` +
         `Профит: <b>${money(c.totalToShare)}</b> (${pctFmt(c.totalPct)})\n` +
-        `На человека: ${money(c.perPerson)}`);
+        `На человека до расходов: ${money(c.perPerson)}`);
     }
 
     case '/rate': {
@@ -476,7 +549,7 @@ async function handleCommand(chatId, cmd, args, userId) {
       if (a.error) {
         return tgSend(chatId, a.error + '\n\nПример: <code>/calc 7800000 81.2 82.3</code>');
       }
-      const d = { amount: a.amount, rate_in: a.rateIn, rate_out: a.rateOut, kickback_pct: method === 2 ? 0.4 : a.kick, method };
+      const d = { amount: a.amount, rate_in: a.rateIn, rate_out: a.rateOut, kickback_pct: method === 2 ? 0.4 : a.kick, method, formula_version: method===2?2:1 };
       return tgSend(chatId, '<b>Расчёт</b> <i>(не сохранён)</i>\n\n' + dealBreakdown(d));
     }
 
@@ -494,13 +567,13 @@ async function handleCommand(chatId, cmd, args, userId) {
 
       const date = mskToday();
       const id = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
-      await pool.query(
-        `INSERT INTO deals (id, date, amount, rate_in, rate_out, kickback_pct, created_by, scope, owner_id, created_at, method)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, 'team', NULL, $8, $9)`,
-        [id, date, a.amount, a.rateIn, a.rateOut, method === 2 ? 0.4 : a.kick, 'telegram', Date.now(), method]
-      );
+      try { await actorQuery('Telegram '+userId,
+        `INSERT INTO deals (id, date, amount, rate_in, rate_out, kickback_pct, created_by, scope, owner_id, created_at, method, formula_version)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, 'team', NULL, $8, $9, $10)`,
+        [id, date, a.amount, a.rateIn, a.rateOut, method === 2 ? 0.4 : a.kick, 'telegram', Date.now(), method, method===2?2:1]
+      ); } catch(e) { if(e.code==='P0001') return tgSend(chatId,'Рабочий день закрыт.'); throw e; }
 
-      const d = { date, amount: a.amount, rate_in: a.rateIn, rate_out: a.rateOut, kickback_pct: method === 2 ? 0.4 : a.kick, method };
+      const d = { date, amount: a.amount, rate_in: a.rateIn, rate_out: a.rateOut, kickback_pct: method === 2 ? 0.4 : a.kick, method, formula_version: method===2?2:1 };
       await tgSend(chatId, '\u2705 <b>Сделка добавлена</b>\n\n' + dealBreakdown(d));
       // в общий чат — только если команду писали не в нём самом
       if (REPORT_CHAT && REPORT_CHAT !== chatId) await notifyNewDeal(d, null);
@@ -559,11 +632,12 @@ app.get('/api/report/daily', async (req, res) => {
   try {
     const day = mskToday();
     const rows = await dealsBetween(day, day);
-    if (rows.length === 0) return res.json({ ok: true, skipped: 'сделок нет' });
+    const report = await finance.periodSummary(pool, day, rows, day, day, computeDeal, money);
+    if (!rows.length && !(await finance.hasExpenses(pool,day))) return res.json({ok:true,skipped:'нет операций'});
 
     await tgSend(REPORT_CHAT,
       '\uD83C\uDF19 <b>Итоги дня</b>\n\n' +
-      summary(day.split('-').reverse().join('.'), rows).split('\n').slice(2).join('\n'));
+      report);
 
     res.json({ ok: true, deals: rows.length });
   } catch (e) {
@@ -571,6 +645,8 @@ app.get('/api/report/daily', async (req, res) => {
     res.status(500).json({ ok: false, error: e.message });
   }
 });
+
+finance.routes(app,pool,checkAccess,computeDeal,money,tgSend,REPORT_CHAT);
 
 // ---- Запуск ----
 initDb()
@@ -581,9 +657,5 @@ initDb()
   })
   .catch((e) => {
     console.error('Не удалось инициализировать базу данных:', e);
-    // Запускаем сервер всё равно, чтобы Render не считал деплой упавшим,
-    // но запросы к данным будут возвращать ошибку до починки подключения.
-    app.listen(PORT, () => {
-      console.log(`Сервер запущен на порту ${PORT} (БД недоступна!)`);
-    });
+    process.exit(1);
   });
